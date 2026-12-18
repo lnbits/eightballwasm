@@ -24,12 +24,15 @@ interface host {
     unhashed-description: option<string>,
     extra: list<tuple<string, string>>
   }
+  record invoice-status-request { payment-hash: string, source-id: string }
+  record invoice-status-response { paid: bool, pending: bool, failed: bool, amount-msat: s64 }
+  invoice-status: func(request: invoice-status-request) -> invoice-status-response;
   record invoice-response {
     payment-hash: string,
     payment-request: string,
     checking-id: string
   }
-  record user-wallet-summary { id: string, name: string, currency: option<string> }
+  record user-wallet-summary { id: string, name: string, currency: option<string>, wallet-type: string, receiving-ready: bool }
   record list-user-wallets-response { wallets: list<user-wallet-summary> }
   record random-id-request { prefix: string }
   record random-id-response { id: string }
@@ -54,10 +57,11 @@ interface utils-currencies {
 
 interface utils-lightning {
   record bolt11-request { bolt11: string }
-  record invoice-expiry-response { expires-at: option<u64> }
-  record invoice-amount-msat-response { amount-msat: option<u64> }
-  invoice-expiry: func(request: bolt11-request) -> invoice-expiry-response;
-  invoice-amount-msat: func(request: bolt11-request) -> invoice-amount-msat-response;
+  record decode-invoice-response {
+    valid: bool, payment-hash: option<string>, amount-msat: option<u64>,
+    expiry: option<u64>, expires-at: option<u64>, memo: option<string>
+  }
+  decode-invoice: func(request: bolt11-request) -> decode-invoice-response;
 }
 
 world extension {
@@ -70,9 +74,11 @@ world extension {
   export create-source: func(request-json: string) -> string;
   export update-source: func(request-json: string) -> string;
   export delete-source: func(request-json: string) -> string;
+  export eightball-manifest: func(request-json: string) -> string;
   export get-public: func(request-json: string) -> string;
   export create-payment: func(request-json: string) -> string;
   export payment-status: func(request-json: string) -> string;
+  export list-unsettled: func(request-json: string) -> string;
   export list-records: func(request-json: string) -> string;
   export lnurl-pay: func(request-json: string) -> string;
   export lnurl-callback: func(request-json: string) -> string;

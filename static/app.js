@@ -75,6 +75,8 @@
     deleting: null,
     payment: null,
     paymentStatus: '',
+    recoveryOffset: 0,
+    recoveryStatus: '',
     payAmount: null,
     contact: {name: '', email: '', ltext: ''},
     sourcePage: {page: 1, rowsPerPage: 10, rowsNumber: 0},
@@ -256,6 +258,24 @@
   async function refresh() {
     await loadList()
     if (kind === 'lnticket') await loadList(true)
+  }
+  async function recoverPayments() {
+    const page = await api(`/unsettled?offset=${state.recoveryOffset}`)
+    let paid = 0
+    let errors = 0
+    for (const attempt of page.attempts) {
+      // Isolate each lookup so one unavailable invoice cannot block the rest.
+      try {
+        const result = await api(`/payments/${encodeURIComponent(attempt)}`)
+        if (result.paid) paid++
+      } catch {
+        errors++
+      }
+    }
+    state.recoveryOffset = page.next ?? 0
+    state.recoveryStatus =
+      `Checked ${page.attempts.length} invoices. ${paid} paid, ${errors} unavailable. ` +
+      (page.next === null ? 'Scan complete.' : 'More pages available.')
   }
   async function exportCsv(records = false) {
     const rows = []
@@ -595,7 +615,29 @@
           class: `col-12 ${kind === 'invoices' ? '' : 'col-md-8'} col-lg-7 q-gutter-y-md`
         },
         [
-          card([section([btn(`New ${singular}`, () => openEditor())])]),
+          card([
+            section([
+              row(
+                [
+                  btn(`New ${singular}`, () => openEditor()),
+                  flat(
+                    state.recoveryOffset
+                      ? 'Check next page'
+                      : 'Recover payments',
+                    recoverPayments
+                  )
+                ],
+                'q-gutter-sm'
+              ),
+              state.recoveryStatus
+                ? h(
+                    'p',
+                    {class: 'q-mt-sm q-mb-none', role: 'status'},
+                    state.recoveryStatus
+                  )
+                : null
+            ])
+          ]),
           tableCard(listTitle),
           ...(kind === 'lnticket' ? [tableCard('Tickets', true)] : [])
         ]

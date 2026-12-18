@@ -1,0 +1,53 @@
+name: CI
+on:
+  pull_request:
+  push:
+    branches: ['**']
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      LNBITS_CORE_PATH: ${{ github.workspace }}/.ci/core
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: lnbits/lnbits
+          ref: 8cb59c1d92a57280687e5729b7a15babe443eef2
+          path: .ci/core
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+      - run: make check
+      - uses: astral-sh/setup-uv@v10.4.0
+        with:
+          python-version: '3.12'
+          working-directory: .ci/core
+      - working-directory: .ci/core
+        run: uv sync --locked
+      - name: Check Python helpers
+        run: |
+          "$LNBITS_CORE_PATH/.venv/bin/ruff" check dev/scripts/*.py
+          "$LNBITS_CORE_PATH/.venv/bin/black" --check --config "$LNBITS_CORE_PATH/pyproject.toml" dev/scripts/*.py
+      - name: Check committed runtime and distribution
+        run: |
+          cd dist
+          sha256sum -c *.zip.sha256
+          cd ..
+          "$LNBITS_CORE_PATH/.venv/bin/python" dev/scripts/package.py --verify
+          make runtime-check PYTHON="$LNBITS_CORE_PATH/.venv/bin/python"
+      - name: Rebuild component and test with FakeWallet
+        run: |
+          npm install --prefix "$RUNNER_TEMP/jco" --no-audit --no-fund @bytecodealliance/jco@1.32.1
+          make build JCO="$RUNNER_TEMP/jco/node_modules/.bin/jco"
+          git diff --exit-code -- dev/dist/index.js
+          make runtime-check package PYTHON="$LNBITS_CORE_PATH/.venv/bin/python"
+          cd dist
+          sha256sum -c *.zip.sha256

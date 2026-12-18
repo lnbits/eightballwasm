@@ -103,6 +103,10 @@ export function createDomain(host) {
     save('attempts', attempt);
     const invoice = host.invoice(id, details.sats, paymentMemo(s), details.metadata);
     if (invoice.amount_msat !== attempt.amount_msat) fail('The returned invoice amount does not match the requested price.');
+    if (!/^[a-f0-9]{64}$/.test(invoice.payment_hash) ||
+        !Number.isSafeInteger(invoice.expires_at) || invoice.expires_at <= host.now()) fail('Invalid or expired invoice.');
+    const earlyHash = row('attempts', id).payment_hash;
+    if (earlyHash && earlyHash !== invoice.payment_hash) fail('Settlement does not match the invoice.');
     save('attempts', {...attempt, ...invoice});
     const response = {...invoice, bolt11:invoice.payment_request, attempt:id, sats:details.sats};
     if (lnurl) return {pr:invoice.payment_request, routes:[], successAction:{tag:'message', message:details.data.word}};
@@ -113,24 +117,40 @@ export function createDomain(host) {
     if (event.extension !== EXTENSION || event.status !== 'success' || event.pending !== false || !extra.source_id) fail('Invalid settlement event.');
     const attempt = row('attempts', extra.source_id);
     const hash = text(event.paymentHash, 'payment hash', 128);
-    if (!/^[a-f0-9]{64}$/i.test(hash) || Number(event.amount) !== attempt.amount_msat) fail('Settlement does not match the invoice.');
+    if (!/^[a-f0-9]{64}$/.test(hash) || Number(event.amount) !== attempt.amount_msat) fail('Settlement does not match the invoice.');
     if (attempt.payment_hash && attempt.payment_hash !== hash) fail('Settlement does not match the invoice.');
     // Core authenticates extension_context, including the original source wallet.
     const binding = event.payment?.extension_context;
     if (binding && (binding.source_id !== attempt.id || binding.extension_id !== EXTENSION || binding.wallet_id !== event.walletId)) fail('Invalid payment binding.');
     if (!binding && event.walletId !== attempt.wallet) fail('Settlement wallet does not match.');
-    let receipt;
-    const existing = host.get('receipts', hash);
-    if (existing) receipt = row('receipts', hash);
-    else {
-      receipt = {id:hash, source_id:attempt.source_id, attempt:attempt.id, wallet:attempt.wallet,
-        credit:attempt.credit, sats:attempt.sats, amount_msat:attempt.amount_msat, time:host.now(),
-        paid:true, details:KIND === 'lnticket' ? {...attempt.details, ltext:''} : attempt.details};
-      // A stable hash key makes repeated/concurrent settlement writes converge.
-      save('receipts', receipt);
-    }
-    if (KIND === 'lnticket') deliver(receipt);
+    // Keep an early event bound even if invoice creation times out.
+    if (!attempt.payment_hash) save('attempts', {...attempt, payment_hash:hash});
+    recordReceipt(attempt, hash);
     return {paid:true, payment_hash:hash};
+  }
+  function recordReceipt(attempt, hash) {
+    if (host.get('receipts', hash)) {
+      const existing = row('receipts', hash);
+      if (existing.attempt !== attempt.id || existing.source_id !== attempt.source_id ||
+          existing.amount_msat !== attempt.amount_msat || existing.wallet !== attempt.wallet ||
+          existing.paid !== true) fail('Receipt does not match the invoice.');
+      return existing;
+    }
+    return save('receipts', {id:hash, source_id:attempt.source_id, attempt:attempt.id, wallet:attempt.wallet,
+      credit:attempt.credit, sats:attempt.sats, amount_msat:attempt.amount_msat, time:host.now(),
+      paid:true, details:attempt.details});
+  }
+  function lookupReceipt(attempt) {
+    const hash = attempt.payment_hash;
+    // An event can arrive before invoice creation returns its hash.
+    if (!hash) return all('receipts', {source_id:attempt.source_id}).find(r => r.attempt === attempt.id);
+    if (!host.get('receipts', hash)) {
+      // Only trust the saved invoice. Core checks direction, owner, wallet and source.
+      const status = host.invoiceStatus(hash, attempt.id);
+      if (Number(status.amountMsat) !== attempt.amount_msat) fail('Payment amount mismatch.');
+      if (status.paid !== true || status.pending !== false || status.failed !== false) return null;
+    }
+    return recordReceipt(attempt, hash);
   }
   function deliver(receipt) {
     const details = row('attempts', receipt.attempt).details;
@@ -169,12 +189,33 @@ export function createDomain(host) {
       save('sources', {...s, deleted:true});
       return {status:true};
     },
+    eightballManifest(request) {
+      const name = Array.from(source(request.id).name);
+      return {
+        name:name.slice(0,128).join(''), short_name:name.slice(0,64).join(''),
+        theme_color:'#1F2234', background_color:'#1F2234', display:'standalone',
+        icons:[192,512].map(size => ({src:`/ext-assets/${EXTENSION}/maskable_icon_x${size}.png`, sizes:`${size}x${size}`}))
+      };
+    },
     getPublic(request) { return publicSource(enriched(source(request.id))); },
     createPayment(request) { return begin(enriched(source(request.id)), request); },
     paymentStatus(request) {
       const attempt = row('attempts', request.attempt);
-      const found = all('receipts', {source_id:attempt.source_id}).find(r => r.attempt === attempt.id);
+      const found = lookupReceipt(attempt);
       return {paid:!!found, ...(KIND === 'eightball' && found ? {word:found.details.word} : {})};
+    },
+    listUnsettled(request = {}) {
+      // Page through immutable attempt IDs so recording a payment never shifts
+      // the remaining rows. Only the authenticated owner can enumerate them.
+      const offset = integer(request.offset ?? 0, 'offset', 0, 0xffffffff);
+      const page = host.page('attempts', {}, offset, 25);
+      const attempts = [];
+      for (const entry of page.rows) {
+        const {payment_hash:hash} = JSON.parse(entry.data);
+        if (hash && !host.get('receipts', hash)) attempts.push(entry.id);
+      }
+      const next = offset + page.rows.length;
+      return {attempts, next:page.rows.length && next < page.total ? next : null};
     },
     listRecords(request = {}) {
       const offset = integer(request.offset ?? 0, 'offset', 0);
