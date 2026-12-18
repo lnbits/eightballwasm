@@ -15,3 +15,12 @@ for (const size of [192, 512]) {
   if (icon.readUInt32BE(16) !== size || icon.readUInt32BE(20) !== size)
     throw new Error('Unexpected public icon size');
 }
+const recovery = config.api_routes.find(r => r.path === '/unsettled');
+if (recovery?.method !== 'GET' || recovery.export !== 'list-unsettled' ||
+    recovery.auth !== 'user' ||
+    config.wasm.exports.find(e => e.name === recovery.export)?.visibility !== 'authenticated')
+  throw new Error('Recovery candidates must be owner-only');
+for (const name of ['create-payment', 'lnurl-callback', 'payment-status', 'handle-invoice-paid']) {
+  if (config.wasm.exports.find(e => e.name === name)?.sync !== true)
+    throw new Error(`Missing settlement serialization on ${name}`);
+}

@@ -40,12 +40,17 @@
       },
       {
         "name": "create-payment",
-        "visibility": "public"
+        "visibility": "public",
+        "sync": true
       },
       {
         "name": "payment-status",
         "visibility": "public",
         "sync": true
+      },
+      {
+        "name": "list-unsettled",
+        "visibility": "authenticated"
       },
       {
         "name": "list-records",
@@ -57,7 +62,8 @@
       },
       {
         "name": "lnurl-callback",
-        "visibility": "public"
+        "visibility": "public",
+        "sync": true
       },
       {
         "name": "handle-invoice-paid",
@@ -170,6 +176,12 @@
         "table": "attempts",
         "idParam": "attempt"
       }
+    },
+    {
+      "method": "GET",
+      "path": "/unsettled",
+      "export": "list-unsettled",
+      "auth": "user"
     },
     {
       "method": "GET",

@@ -2,7 +2,7 @@ name: CI
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: ['**']
 permissions:
   contents: read
 
@@ -32,11 +32,16 @@ jobs:
           working-directory: .ci/core
       - working-directory: .ci/core
         run: uv sync --locked
+      - name: Check Python helpers
+        run: |
+          "$LNBITS_CORE_PATH/.venv/bin/ruff" check dev/scripts/*.py
+          "$LNBITS_CORE_PATH/.venv/bin/black" --check --config "$LNBITS_CORE_PATH/pyproject.toml" dev/scripts/*.py
       - name: Check committed runtime and distribution
         run: |
           cd dist
           sha256sum -c *.zip.sha256
           cd ..
+          "$LNBITS_CORE_PATH/.venv/bin/python" dev/scripts/package.py --verify
           make runtime-check PYTHON="$LNBITS_CORE_PATH/.venv/bin/python"
       - name: Rebuild component and test with FakeWallet
         run: |

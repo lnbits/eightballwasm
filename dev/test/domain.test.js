@@ -138,3 +138,66 @@ test('public app manifest is source-specific, bounded and excludes the private w
   f.domain.deleteSource(request);
   assert.throws(() => f.domain.eightballManifest(request), /not found/);
 });
+
+test('owner can recover a missed LNURL event without a buyer polling', () => {
+  const f = fixture(), source = f.create();
+  const callback = f.domain.lnurlCallback({id:source.id, amount:10000});
+  const invoice = f.invoices[0];
+  assert.equal('attempt' in callback, false);
+  f.owner('bob');
+  assert.deepEqual(f.domain.listUnsettled({owner:'alice'}), {attempts:[], next:null});
+  f.owner('alice');
+  f.domain.deleteSource({id:source.id});
+  const page = f.domain.listUnsettled();
+  assert.deepEqual(page, {attempts:[invoice.sourceId], next:null});
+  const request = {attempt:page.attempts[0]};
+  assert.deepEqual(f.domain.paymentStatus(request), {paid:false});
+  assert.deepEqual(f.domain.listUnsettled(), page);
+  f.h.invoiceStatus = (hash, id) => {
+    assert.equal(hash, invoice.payment_hash);
+    assert.equal(id, invoice.sourceId);
+    return {amountMsat:10000n, paid:true, pending:false, failed:false};
+  };
+  assert.deepEqual(f.domain.paymentStatus(request), {paid:true, word:callback.successAction.message});
+  assert.deepEqual(f.domain.listUnsettled(), {attempts:[], next:null});
+  f.domain.handleInvoicePaid(f.event(invoice));
+  assert.equal(f.domain.listRecords().total, 1);
+});
+
+test('owner scan skips completed rows without shifting the next page', () => {
+  const f = fixture(), source = f.create();
+  for (let i = 0; i < 26; i++) f.domain.lnurlCallback({id:source.id, amount:10000});
+  const first = f.domain.listUnsettled({limit:500});
+  assert.equal(first.attempts.length, 25);
+  assert.equal(first.next, 25);
+  f.domain.handleInvoicePaid(f.event(f.invoices.find(i => i.sourceId === first.attempts[0])));
+  assert.equal(f.domain.listUnsettled().attempts.length, 24);
+  const last = f.domain.listUnsettled({offset:String(first.next)});
+  assert.equal(last.attempts.length, 1);
+  assert.equal(last.next, null);
+  assert.equal(new Set([...first.attempts, ...last.attempts]).size, 26);
+  for (const offset of [-1, 0x100000000, '12.3']) assert.throws(() => f.domain.listUnsettled({offset}));
+});
+
+test('a timed-out creation retains the first trusted hash and rejects another settlement', () => {
+  const f = fixture(), source = f.create();
+  f.h.duringInvoice = invoice => {
+    f.domain.handleInvoicePaid(f.event(invoice));
+    throw new Error('timeout');
+  };
+  assert.throws(() => f.domain.lnurlCallback({id:source.id, amount:10000}), /timeout/);
+  const event = f.event(f.invoices[0]);
+  assert.throws(() => f.domain.handleInvoicePaid({...event, paymentHash:'a'.repeat(64)}), /match/);
+  assert.equal(f.domain.listRecords().total, 1);
+  assert.deepEqual(f.domain.listUnsettled(), {attempts:[], next:null});
+});
+
+test('refuse expired, malformed or incorrectly priced invoices', () => {
+  const f = fixture(), source = f.create();
+  const issue = f.h.invoice;
+  for (const patch of [{expires_at:f.h.now()}, {payment_hash:'oops'}, {amount_msat:1}]) {
+    f.h.invoice = (...args) => ({...issue(...args), ...patch});
+    assert.throws(() => f.domain.lnurlCallback({id:source.id, amount:10000}), /invoice/);
+  }
+  assert.deepEqual(f.domain.listUnsettled(), {attempts:[], next:null});
+});

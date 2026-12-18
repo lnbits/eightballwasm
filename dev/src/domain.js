@@ -103,6 +103,10 @@ export function createDomain(host) {
     save('attempts', attempt);
     const invoice = host.invoice(id, details.sats, paymentMemo(s), details.metadata);
     if (invoice.amount_msat !== attempt.amount_msat) fail('The returned invoice amount does not match the requested price.');
+    if (!/^[a-f0-9]{64}$/.test(invoice.payment_hash) ||
+        !Number.isSafeInteger(invoice.expires_at) || invoice.expires_at <= host.now()) fail('Invalid or expired invoice.');
+    const earlyHash = row('attempts', id).payment_hash;
+    if (earlyHash && earlyHash !== invoice.payment_hash) fail('Settlement does not match the invoice.');
     save('attempts', {...attempt, ...invoice});
     const response = {...invoice, bolt11:invoice.payment_request, attempt:id, sats:details.sats};
     if (lnurl) return {pr:invoice.payment_request, routes:[], successAction:{tag:'message', message:details.data.word}};
@@ -113,12 +117,14 @@ export function createDomain(host) {
     if (event.extension !== EXTENSION || event.status !== 'success' || event.pending !== false || !extra.source_id) fail('Invalid settlement event.');
     const attempt = row('attempts', extra.source_id);
     const hash = text(event.paymentHash, 'payment hash', 128);
-    if (!/^[a-f0-9]{64}$/i.test(hash) || Number(event.amount) !== attempt.amount_msat) fail('Settlement does not match the invoice.');
+    if (!/^[a-f0-9]{64}$/.test(hash) || Number(event.amount) !== attempt.amount_msat) fail('Settlement does not match the invoice.');
     if (attempt.payment_hash && attempt.payment_hash !== hash) fail('Settlement does not match the invoice.');
     // Core authenticates extension_context, including the original source wallet.
     const binding = event.payment?.extension_context;
     if (binding && (binding.source_id !== attempt.id || binding.extension_id !== EXTENSION || binding.wallet_id !== event.walletId)) fail('Invalid payment binding.');
     if (!binding && event.walletId !== attempt.wallet) fail('Settlement wallet does not match.');
+    // Keep an early event bound even if invoice creation times out.
+    if (!attempt.payment_hash) save('attempts', {...attempt, payment_hash:hash});
     recordReceipt(attempt, hash);
     return {paid:true, payment_hash:hash};
   }
@@ -197,6 +203,19 @@ export function createDomain(host) {
       const attempt = row('attempts', request.attempt);
       const found = lookupReceipt(attempt);
       return {paid:!!found, ...(KIND === 'eightball' && found ? {word:found.details.word} : {})};
+    },
+    listUnsettled(request = {}) {
+      // Page through immutable attempt IDs so recording a payment never shifts
+      // the remaining rows. Only the authenticated owner can enumerate them.
+      const offset = integer(request.offset ?? 0, 'offset', 0, 0xffffffff);
+      const page = host.page('attempts', {}, offset, 25);
+      const attempts = [];
+      for (const entry of page.rows) {
+        const {payment_hash:hash} = JSON.parse(entry.data);
+        if (hash && !host.get('receipts', hash)) attempts.push(entry.id);
+      }
+      const next = offset + page.rows.length;
+      return {attempts, next:page.rows.length && next < page.total ? next : null};
     },
     listRecords(request = {}) {
       const offset = integer(request.offset ?? 0, 'offset', 0);

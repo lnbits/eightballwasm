@@ -1,6 +1,6 @@
 import {storageGet, storageSet, storageGetPaginated, createInvoicePublic, invoiceStatus, listUserWallets, randomId, now} from 'lnbits:extension/host'
 import {listCurrencies as hostCurrencies, fiatToSats} from 'lnbits:extension/utils-currencies'
-import {invoiceAmountMsat, invoiceExpiry} from 'lnbits:extension/utils-lightning'
+import {decodeInvoice} from 'lnbits:extension/utils-lightning'
 
 function createHost() {
   return {
@@ -10,7 +10,10 @@ function createHost() {
       const r = storageGetPaginated({table, filtersJson:JSON.stringify(filters), search:'', searchFields:[], sortBy:'id', descending:false, limit, offset});
       return {rows:JSON.parse(r.rowsJson), total:Number(r.total)};
     },
-    wallets() { return listUserWallets().wallets; },
+    wallets() {
+      return listUserWallets().wallets.filter(w =>
+        w.receivingReady && ['lightning', 'lightning-shared'].includes(w.walletType));
+    },
     currencies() { return ['sats', ...hostCurrencies().currencies.filter(x => x !== 'sat' && x !== 'sats')]; },
     fiat(amount, currency) { return Number(fiatToSats({amount, currency}).amountSat); },
     id() { return randomId({prefix:'r'}).id; },
@@ -21,9 +24,10 @@ function createHost() {
       const bytes = encodeURIComponent(metadata).replace(/%([0-9A-F]{2})|./g,
         (c, escaped) => escaped || c.charCodeAt(0).toString(16).padStart(2, '0'));
       const r = createInvoicePublic({sourceId, amount, currency:'sat', memo, extra:[], unhashedDescription:bytes});
+      const parsed = decodeInvoice({bolt11:r.paymentRequest});
+      if (!parsed.valid || parsed.paymentHash !== r.paymentHash) throw new Error('Invoice hash mismatch.');
       return {payment_hash:r.paymentHash, payment_request:r.paymentRequest, checking_id:r.checkingId,
-        amount_msat:Number(invoiceAmountMsat({bolt11:r.paymentRequest}).amountMsat),
-        expires_at:Number(invoiceExpiry({bolt11:r.paymentRequest}).expiresAt)};
+        amount_msat:Number(parsed.amountMsat), expires_at:Number(parsed.expiresAt)};
     },
     
   };
@@ -134,6 +138,10 @@ function createDomain(host) {
     save('attempts', attempt);
     const invoice = host.invoice(id, details.sats, paymentMemo(s), details.metadata);
     if (invoice.amount_msat !== attempt.amount_msat) fail('The returned invoice amount does not match the requested price.');
+    if (!/^[a-f0-9]{64}$/.test(invoice.payment_hash) ||
+        !Number.isSafeInteger(invoice.expires_at) || invoice.expires_at <= host.now()) fail('Invalid or expired invoice.');
+    const earlyHash = row('attempts', id).payment_hash;
+    if (earlyHash && earlyHash !== invoice.payment_hash) fail('Settlement does not match the invoice.');
     save('attempts', {...attempt, ...invoice});
     const response = {...invoice, bolt11:invoice.payment_request, attempt:id, sats:details.sats};
     if (lnurl) return {pr:invoice.payment_request, routes:[], successAction:{tag:'message', message:details.data.word}};
@@ -144,12 +152,14 @@ function createDomain(host) {
     if (event.extension !== EXTENSION || event.status !== 'success' || event.pending !== false || !extra.source_id) fail('Invalid settlement event.');
     const attempt = row('attempts', extra.source_id);
     const hash = text(event.paymentHash, 'payment hash', 128);
-    if (!/^[a-f0-9]{64}$/i.test(hash) || Number(event.amount) !== attempt.amount_msat) fail('Settlement does not match the invoice.');
+    if (!/^[a-f0-9]{64}$/.test(hash) || Number(event.amount) !== attempt.amount_msat) fail('Settlement does not match the invoice.');
     if (attempt.payment_hash && attempt.payment_hash !== hash) fail('Settlement does not match the invoice.');
     // Core authenticates extension_context, including the original source wallet.
     const binding = event.payment?.extension_context;
     if (binding && (binding.source_id !== attempt.id || binding.extension_id !== EXTENSION || binding.wallet_id !== event.walletId)) fail('Invalid payment binding.');
     if (!binding && event.walletId !== attempt.wallet) fail('Settlement wallet does not match.');
+    // Keep an early event bound even if invoice creation times out.
+    if (!attempt.payment_hash) save('attempts', {...attempt, payment_hash:hash});
     recordReceipt(attempt, hash);
     return {paid:true, payment_hash:hash};
   }
@@ -229,6 +239,19 @@ function createDomain(host) {
       const found = lookupReceipt(attempt);
       return {paid:!!found, ...(KIND === 'eightball' && found ? {word:found.details.word} : {})};
     },
+    listUnsettled(request = {}) {
+      // Page through immutable attempt IDs so recording a payment never shifts
+      // the remaining rows. Only the authenticated owner can enumerate them.
+      const offset = integer(request.offset ?? 0, 'offset', 0, 0xffffffff);
+      const page = host.page('attempts', {}, offset, 25);
+      const attempts = [];
+      for (const entry of page.rows) {
+        const {payment_hash:hash} = JSON.parse(entry.data);
+        if (hash && !host.get('receipts', hash)) attempts.push(entry.id);
+      }
+      const next = offset + page.rows.length;
+      return {attempts, next:page.rows.length && next < page.total ? next : null};
+    },
     listRecords(request = {}) {
       const offset = integer(request.offset ?? 0, 'offset', 0);
       const page = host.page('receipts', {hidden:false, ...(request.source ? {source_id:text(request.source,'source ID',160)} : {})}, offset, 25);
@@ -283,6 +306,7 @@ export function eightballManifest(request) { return run('eightballManifest', req
 export function getPublic(request) { return run('getPublic', request, false); }
 export function createPayment(request) { return run('createPayment', request, false); }
 export function paymentStatus(request) { return run('paymentStatus', request, false); }
+export function listUnsettled(request) { return run('listUnsettled', request); }
 export function listRecords(request) { return run('listRecords', request, false); }
 export function lnurlPay(request) { return run('lnurlPay', request, true); }
 export function lnurlCallback(request) { return run('lnurlCallback', request, true); }

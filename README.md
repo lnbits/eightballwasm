@@ -39,7 +39,9 @@ Payment creation returns `attempt`, `payment_hash`, `payment_request`, `sats`, a
 
 Payment attempts snapshot the receiving wallet, amount and private data before invoice creation. Successful settlements validate extension, source, hash, amount and wallet binding. Receipts use the payment hash as their stable ID, so duplicate events cannot add the same payment twice. Deleting a source hides it but preserves outstanding invoice bindings and accounting records.
 
-When a receipt is missing, polling checks the stored invoice hash and attempt ID with core. The answer is shown only for a successful, non-pending invoice with the expected amount and owner binding. A replay reuses the same receipt. If both event delivery and polling stop, there is no scheduled recovery. LNURL wallets receive their success action directly.
+When a receipt is missing, polling checks the stored invoice hash and attempt ID with core. The answer is shown only for a successful, non-pending invoice with the expected amount and owner binding. A replay reuses the same receipt. LNURL wallets receive their success action directly. If a browser never polls, the owner can select **Recover payments** in management to check one page of up to 25 attempts, including LNURL callbacks. Use **Check next page** until the scan finishes. Each stored invoice is checked independently. Unavailable invoices stay uncredited and can be retried on the next scan. Recovery runs on demand.
+
+The authenticated `GET /unsettled?offset=0` route returns the current owner's attempt IDs with a stored invoice hash and no receipt, plus the next page offset or `null`. The management action invokes `GET /payments/<attempt>` for each candidate. Attempts without a saved hash require a settlement event for recovery.
 
 A timeout after invoice creation can leave an unreturned invoice; it does not reverse payment. Receipts remain authoritative, and totals are computed from them rather than mutable counters. Aggregate scans are bounded at 20,000 records per source; CSV exports are bounded at 10,000 rows and 1 MiB.
 
