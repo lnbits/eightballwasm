@@ -1,4 +1,4 @@
-import {storageGet, storageSet, storageGetPaginated, createInvoicePublic, listUserWallets, randomId, now} from 'lnbits:extension/host'
+import {storageGet, storageSet, storageGetPaginated, createInvoicePublic, invoiceStatus, listUserWallets, randomId, now} from 'lnbits:extension/host'
 import {listCurrencies as hostCurrencies, fiatToSats} from 'lnbits:extension/utils-currencies'
 import {invoiceAmountMsat, invoiceExpiry} from 'lnbits:extension/utils-lightning'
 
@@ -15,8 +15,12 @@ export function createHost() {
     fiat(amount, currency) { return Number(fiatToSats({amount, currency}).amountSat); },
     id() { return randomId({prefix:'r'}).id; },
     now() { return Number(now().timestamp); },
+    invoiceStatus(paymentHash, sourceId) { return invoiceStatus({paymentHash, sourceId}); },
     invoice(sourceId, amount, memo, metadata) {
-      const r = createInvoicePublic({sourceId, amount, currency:'sat', memo, extra:[], unhashedDescription:metadata});
+      // The WIT field takes hex, not the discovery string or its digest.
+      const bytes = encodeURIComponent(metadata).replace(/%([0-9A-F]{2})|./g,
+        (c, escaped) => escaped || c.charCodeAt(0).toString(16).padStart(2, '0'));
+      const r = createInvoicePublic({sourceId, amount, currency:'sat', memo, extra:[], unhashedDescription:bytes});
       return {payment_hash:r.paymentHash, payment_request:r.paymentRequest, checking_id:r.checkingId,
         amount_msat:Number(invoiceAmountMsat({bolt11:r.paymentRequest}).amountMsat),
         expires_at:Number(invoiceExpiry({bolt11:r.paymentRequest}).expiresAt)};

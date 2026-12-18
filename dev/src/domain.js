@@ -119,18 +119,32 @@ export function createDomain(host) {
     const binding = event.payment?.extension_context;
     if (binding && (binding.source_id !== attempt.id || binding.extension_id !== EXTENSION || binding.wallet_id !== event.walletId)) fail('Invalid payment binding.');
     if (!binding && event.walletId !== attempt.wallet) fail('Settlement wallet does not match.');
-    let receipt;
-    const existing = host.get('receipts', hash);
-    if (existing) receipt = row('receipts', hash);
-    else {
-      receipt = {id:hash, source_id:attempt.source_id, attempt:attempt.id, wallet:attempt.wallet,
-        credit:attempt.credit, sats:attempt.sats, amount_msat:attempt.amount_msat, time:host.now(),
-        paid:true, details:KIND === 'lnticket' ? {...attempt.details, ltext:''} : attempt.details};
-      // A stable hash key makes repeated/concurrent settlement writes converge.
-      save('receipts', receipt);
-    }
-    if (KIND === 'lnticket') deliver(receipt);
+    recordReceipt(attempt, hash);
     return {paid:true, payment_hash:hash};
+  }
+  function recordReceipt(attempt, hash) {
+    if (host.get('receipts', hash)) {
+      const existing = row('receipts', hash);
+      if (existing.attempt !== attempt.id || existing.source_id !== attempt.source_id ||
+          existing.amount_msat !== attempt.amount_msat || existing.wallet !== attempt.wallet ||
+          existing.paid !== true) fail('Receipt does not match the invoice.');
+      return existing;
+    }
+    return save('receipts', {id:hash, source_id:attempt.source_id, attempt:attempt.id, wallet:attempt.wallet,
+      credit:attempt.credit, sats:attempt.sats, amount_msat:attempt.amount_msat, time:host.now(),
+      paid:true, details:attempt.details});
+  }
+  function lookupReceipt(attempt) {
+    const hash = attempt.payment_hash;
+    // An event can arrive before invoice creation returns its hash.
+    if (!hash) return all('receipts', {source_id:attempt.source_id}).find(r => r.attempt === attempt.id);
+    if (!host.get('receipts', hash)) {
+      // Only trust the saved invoice. Core checks direction, owner, wallet and source.
+      const status = host.invoiceStatus(hash, attempt.id);
+      if (Number(status.amountMsat) !== attempt.amount_msat) fail('Payment amount mismatch.');
+      if (status.paid !== true || status.pending !== false || status.failed !== false) return null;
+    }
+    return recordReceipt(attempt, hash);
   }
   function deliver(receipt) {
     const details = row('attempts', receipt.attempt).details;
@@ -169,11 +183,19 @@ export function createDomain(host) {
       save('sources', {...s, deleted:true});
       return {status:true};
     },
+    eightballManifest(request) {
+      const name = Array.from(source(request.id).name);
+      return {
+        name:name.slice(0,128).join(''), short_name:name.slice(0,64).join(''),
+        theme_color:'#1F2234', background_color:'#1F2234', display:'standalone',
+        icons:[192,512].map(size => ({src:`/ext-assets/${EXTENSION}/maskable_icon_x${size}.png`, sizes:`${size}x${size}`}))
+      };
+    },
     getPublic(request) { return publicSource(enriched(source(request.id))); },
     createPayment(request) { return begin(enriched(source(request.id)), request); },
     paymentStatus(request) {
       const attempt = row('attempts', request.attempt);
-      const found = all('receipts', {source_id:attempt.source_id}).find(r => r.attempt === attempt.id);
+      const found = lookupReceipt(attempt);
       return {paid:!!found, ...(KIND === 'eightball' && found ? {word:found.details.word} : {})};
     },
     listRecords(request = {}) {

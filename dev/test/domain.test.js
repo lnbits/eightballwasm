@@ -11,6 +11,7 @@ function fixture() {
     page(t,filters={},offset=0,limit=1000){const all=[...tables.entries()].filter(([k,r])=>k.startsWith(`${owner}/${t}/`)&&Object.entries(filters).every(([f,v])=>r[f]===v)).map(([,r])=>structuredClone(r)).sort((a,b)=>a.id.localeCompare(b.id));return {rows:all.slice(offset,offset+limit),total:all.length};},
     wallets(){return [{id:owner+'-wallet',name:owner}];},
     currencies(){return ['sats','USD'];},fiat(amount){return Math.round(amount*1000);},id(){return `r${++counter}`;},now(){return 1700000000;},
+    invoiceStatus(hash,id){return {amountMsat:invoices.find(i=>i.payment_hash===hash&&i.sourceId===id).amount_msat,paid:false,pending:true,failed:false};},
     invoice(sourceId,amount,memo,metadata){const payment_hash=String(++counter).padStart(64,'0');const p={payment_hash,payment_request:'bolt11',checking_id:payment_hash,amount_msat:amount*1000,expires_at:1700003600};invoices.push({sourceId,amount,memo,metadata,...p});if(h.duringInvoice)h.duringInvoice(invoices.at(-1));return p;},
     post(url,body,id){posts.push({url,body,id});return h.httpStatus??200;}
   };
@@ -88,3 +89,52 @@ if(kind==='invoices') {
   const p=f.domain.getPublic({id:s.id});assert.equal(p.payments,4936);assert.equal(p.remaining,0);
  });
 }
+
+test('recover only the bound successful invoice, then reuse the receipt on replay', () => {
+  const f = fixture(), source = f.create();
+  const payment = f.domain.createPayment(f.request(source));
+  const req = {attempt:payment.attempt, paymentHash:'b'.repeat(64), sourceId:'other', paid:true};
+  const settled = {amountMsat:10000n, paid:true, pending:false, failed:false};
+  f.h.invoiceStatus = (hash, id) => {
+    assert.equal(hash, payment.payment_hash);
+    assert.equal(id, payment.attempt);
+    return settled;
+  };
+  f.domain.deleteSource({id:source.id});
+  const result = f.domain.paymentStatus(req);
+  assert.equal(result.paid, true);
+  assert.ok(source.wordlist.split('\n').includes(result.word));
+  f.h.invoiceStatus = () => assert.fail('cached receipt must not trigger another lookup');
+  f.domain.handleInvoicePaid(f.event(f.invoices[0]));
+  assert.deepEqual(f.domain.paymentStatus(req), result);
+  assert.equal(f.domain.listRecords().total, 1);
+});
+
+test('pending, failed, uncertain and mismatched invoices never disclose the answer', () => {
+  const f = fixture(), source = f.create();
+  const payment = f.domain.createPayment(f.request(source));
+  const req = {attempt:payment.attempt};
+  for (const patch of [{paid:false}, {pending:true}, {failed:true}, {failed:undefined}]) {
+    f.h.invoiceStatus = () => ({amountMsat:10000n, paid:true, pending:false, failed:false, ...patch});
+    assert.deepEqual(f.domain.paymentStatus(req), {paid:false});
+  }
+  f.h.invoiceStatus = () => ({amountMsat:1, paid:true, pending:false, failed:false});
+  assert.throws(() => f.domain.paymentStatus(req), /amount mismatch/);
+  f.h.invoiceStatus = () => { throw new Error('unavailable'); };
+  assert.throws(() => f.domain.paymentStatus(req), /unavailable/);
+  assert.equal(f.domain.listRecords().total, 0);
+});
+
+test('public app manifest is source-specific, bounded and excludes the private words', () => {
+  const f = fixture();
+  const source = f.domain.createSource({...f.data, name:'🎱'.repeat(150), wallet:'alice-wallet'});
+  const request = {id:source.id};
+  const manifest = f.domain.eightballManifest(request);
+  assert.equal(manifest.name, '🎱'.repeat(128));
+  assert.equal(manifest.short_name, '🎱'.repeat(64));
+  assert.equal(manifest.display,'standalone');
+  assert.deepEqual(manifest.icons.map(icon => icon.sizes), ['192x192', '512x512']);
+  assert.equal('wallet' in manifest || 'wordlist' in manifest, false);
+  f.domain.deleteSource(request);
+  assert.throws(() => f.domain.eightballManifest(request), /not found/);
+});

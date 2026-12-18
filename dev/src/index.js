@@ -6,7 +6,7 @@ function run(op, raw, lnurl = false) {
     const request = JSON.parse(raw || '{}');
     if (!request || typeof request !== 'object' || Array.isArray(request)) throw new Error('Invalid request.');
     const data = domain[op](request);
-    return JSON.stringify(lnurl ? data : {ok:true, data});
+    return JSON.stringify(lnurl || op === 'eightballManifest' ? data : {ok:true, data});
   } catch (error) {
     const message = error.public === true ? error.message : 'The request could not be completed.';
     return JSON.stringify(lnurl ? {status:'ERROR', reason:message} : {ok:false, error:message});
@@ -18,6 +18,7 @@ export function listSources(request) { return run('listSources', request, false)
 export function createSource(request) { return run('createSource', request, false); }
 export function updateSource(request) { return run('updateSource', request, false); }
 export function deleteSource(request) { return run('deleteSource', request, false); }
+export function eightballManifest(request) { return run('eightballManifest', request); }
 export function getPublic(request) { return run('getPublic', request, false); }
 export function createPayment(request) { return run('createPayment', request, false); }
 export function paymentStatus(request) { return run('paymentStatus', request, false); }

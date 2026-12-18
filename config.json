@@ -3,7 +3,7 @@
   "name": "Eightball WASM",
   "short_description": "WASM clone of the Eightball Python extension.",
   "version": "0.1.0",
-  "min_lnbits_version": "1.7.1",
+  "min_lnbits_version": "1.8.0-rc1",
   "extension_type": "wasm",
   "wasm": {
     "module": "wasm/module.wasm",
@@ -44,7 +44,8 @@
       },
       {
         "name": "payment-status",
-        "visibility": "public"
+        "visibility": "public",
+        "sync": true
       },
       {
         "name": "list-records",
@@ -60,7 +61,12 @@
       },
       {
         "name": "handle-invoice-paid",
-        "visibility": "event"
+        "visibility": "event",
+        "sync": true
+      },
+      {
+        "name": "eightball-manifest",
+        "visibility": "public"
       }
     ]
   },
@@ -79,7 +85,8 @@
       "auth": "public",
       "path_params": {
         "id": "id"
-      }
+      },
+      "web_manifest": "/manifest/{id}"
     }
   ],
   "api_routes": [
@@ -181,12 +188,27 @@
       "ownerContext": {
         "table": "sources",
         "idParam": "id"
-      }
+      },
+      "openapi": "wasm/lnurl.json"
     },
     {
       "method": "GET",
       "path": "/lnurl/paycb/{id}",
       "export": "lnurl-callback",
+      "auth": "public",
+      "path_params": {
+        "id": "id"
+      },
+      "ownerContext": {
+        "table": "sources",
+        "idParam": "id"
+      },
+      "openapi": "wasm/lnurl.json"
+    },
+    {
+      "method": "GET",
+      "path": "/manifest/{id}",
+      "export": "eightball-manifest",
       "auth": "public",
       "path_params": {
         "id": "id"
@@ -223,6 +245,10 @@
           "wallet_field": "wallet"
         }
       ]
+    },
+    {
+      "id": "wallet.invoice_status",
+      "description": "Recover a missed settlement for the invoice bound to this Eightball attempt."
     }
   ]
 }

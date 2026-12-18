@@ -24,6 +24,9 @@ interface host {
     unhashed-description: option<string>,
     extra: list<tuple<string, string>>
   }
+  record invoice-status-request { payment-hash: string, source-id: string }
+  record invoice-status-response { paid: bool, pending: bool, failed: bool, amount-msat: s64 }
+  invoice-status: func(request: invoice-status-request) -> invoice-status-response;
   record invoice-response {
     payment-hash: string,
     payment-request: string,
@@ -70,6 +73,7 @@ world extension {
   export create-source: func(request-json: string) -> string;
   export update-source: func(request-json: string) -> string;
   export delete-source: func(request-json: string) -> string;
+  export eightball-manifest: func(request-json: string) -> string;
   export get-public: func(request-json: string) -> string;
   export create-payment: func(request-json: string) -> string;
   export payment-status: func(request-json: string) -> string;

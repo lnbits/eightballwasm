@@ -4,13 +4,18 @@ import json
 import os
 import sys
 import zipfile
+from tempfile import TemporaryDirectory
 from pathlib import Path
 from types import SimpleNamespace
 
 extension = Path(__file__).resolve().parents[2]
-root = extension.parents[2]
+root = Path(os.environ.get("LNBITS_CORE_PATH") or extension.parents[2])
 sys.path.insert(0, str(root))
 os.environ["DEBUG"] = "false"
+temp = TemporaryDirectory(prefix="lnbits-eightball-package-")
+os.environ["LNBITS_DATA_FOLDER"] = temp.name
+os.environ["LNBITS_DATABASE_URL"] = ""
+os.environ["LNBITS_BACKEND_WALLET_CLASS"] = "FakeWallet"
 config = json.loads((extension / "config.json").read_text())
 module = extension / config["wasm"]["module"]
 if not module.is_file():

@@ -1,4 +1,4 @@
-import {storageGet, storageSet, storageGetPaginated, createInvoicePublic, listUserWallets, randomId, now} from 'lnbits:extension/host'
+import {storageGet, storageSet, storageGetPaginated, createInvoicePublic, invoiceStatus, listUserWallets, randomId, now} from 'lnbits:extension/host'
 import {listCurrencies as hostCurrencies, fiatToSats} from 'lnbits:extension/utils-currencies'
 import {invoiceAmountMsat, invoiceExpiry} from 'lnbits:extension/utils-lightning'
 
@@ -15,8 +15,12 @@ function createHost() {
     fiat(amount, currency) { return Number(fiatToSats({amount, currency}).amountSat); },
     id() { return randomId({prefix:'r'}).id; },
     now() { return Number(now().timestamp); },
+    invoiceStatus(paymentHash, sourceId) { return invoiceStatus({paymentHash, sourceId}); },
     invoice(sourceId, amount, memo, metadata) {
-      const r = createInvoicePublic({sourceId, amount, currency:'sat', memo, extra:[], unhashedDescription:metadata});
+      // The WIT field takes hex, not the discovery string or its digest.
+      const bytes = encodeURIComponent(metadata).replace(/%([0-9A-F]{2})|./g,
+        (c, escaped) => escaped || c.charCodeAt(0).toString(16).padStart(2, '0'));
+      const r = createInvoicePublic({sourceId, amount, currency:'sat', memo, extra:[], unhashedDescription:bytes});
       return {payment_hash:r.paymentHash, payment_request:r.paymentRequest, checking_id:r.checkingId,
         amount_msat:Number(invoiceAmountMsat({bolt11:r.paymentRequest}).amountMsat),
         expires_at:Number(invoiceExpiry({bolt11:r.paymentRequest}).expiresAt)};
@@ -146,18 +150,32 @@ function createDomain(host) {
     const binding = event.payment?.extension_context;
     if (binding && (binding.source_id !== attempt.id || binding.extension_id !== EXTENSION || binding.wallet_id !== event.walletId)) fail('Invalid payment binding.');
     if (!binding && event.walletId !== attempt.wallet) fail('Settlement wallet does not match.');
-    let receipt;
-    const existing = host.get('receipts', hash);
-    if (existing) receipt = row('receipts', hash);
-    else {
-      receipt = {id:hash, source_id:attempt.source_id, attempt:attempt.id, wallet:attempt.wallet,
-        credit:attempt.credit, sats:attempt.sats, amount_msat:attempt.amount_msat, time:host.now(),
-        paid:true, details:KIND === 'lnticket' ? {...attempt.details, ltext:''} : attempt.details};
-      // A stable hash key makes repeated/concurrent settlement writes converge.
-      save('receipts', receipt);
-    }
-    if (KIND === 'lnticket') deliver(receipt);
+    recordReceipt(attempt, hash);
     return {paid:true, payment_hash:hash};
+  }
+  function recordReceipt(attempt, hash) {
+    if (host.get('receipts', hash)) {
+      const existing = row('receipts', hash);
+      if (existing.attempt !== attempt.id || existing.source_id !== attempt.source_id ||
+          existing.amount_msat !== attempt.amount_msat || existing.wallet !== attempt.wallet ||
+          existing.paid !== true) fail('Receipt does not match the invoice.');
+      return existing;
+    }
+    return save('receipts', {id:hash, source_id:attempt.source_id, attempt:attempt.id, wallet:attempt.wallet,
+      credit:attempt.credit, sats:attempt.sats, amount_msat:attempt.amount_msat, time:host.now(),
+      paid:true, details:attempt.details});
+  }
+  function lookupReceipt(attempt) {
+    const hash = attempt.payment_hash;
+    // An event can arrive before invoice creation returns its hash.
+    if (!hash) return all('receipts', {source_id:attempt.source_id}).find(r => r.attempt === attempt.id);
+    if (!host.get('receipts', hash)) {
+      // Only trust the saved invoice. Core checks direction, owner, wallet and source.
+      const status = host.invoiceStatus(hash, attempt.id);
+      if (Number(status.amountMsat) !== attempt.amount_msat) fail('Payment amount mismatch.');
+      if (status.paid !== true || status.pending !== false || status.failed !== false) return null;
+    }
+    return recordReceipt(attempt, hash);
   }
   function deliver(receipt) {
     const details = row('attempts', receipt.attempt).details;
@@ -196,11 +214,19 @@ function createDomain(host) {
       save('sources', {...s, deleted:true});
       return {status:true};
     },
+    eightballManifest(request) {
+      const name = Array.from(source(request.id).name);
+      return {
+        name:name.slice(0,128).join(''), short_name:name.slice(0,64).join(''),
+        theme_color:'#1F2234', background_color:'#1F2234', display:'standalone',
+        icons:[192,512].map(size => ({src:`/ext-assets/${EXTENSION}/maskable_icon_x${size}.png`, sizes:`${size}x${size}`}))
+      };
+    },
     getPublic(request) { return publicSource(enriched(source(request.id))); },
     createPayment(request) { return begin(enriched(source(request.id)), request); },
     paymentStatus(request) {
       const attempt = row('attempts', request.attempt);
-      const found = all('receipts', {source_id:attempt.source_id}).find(r => r.attempt === attempt.id);
+      const found = lookupReceipt(attempt);
       return {paid:!!found, ...(KIND === 'eightball' && found ? {word:found.details.word} : {})};
     },
     listRecords(request = {}) {
@@ -241,7 +267,7 @@ function run(op, raw, lnurl = false) {
     const request = JSON.parse(raw || '{}');
     if (!request || typeof request !== 'object' || Array.isArray(request)) throw new Error('Invalid request.');
     const data = domain[op](request);
-    return JSON.stringify(lnurl ? data : {ok:true, data});
+    return JSON.stringify(lnurl || op === 'eightballManifest' ? data : {ok:true, data});
   } catch (error) {
     const message = error.public === true ? error.message : 'The request could not be completed.';
     return JSON.stringify(lnurl ? {status:'ERROR', reason:message} : {ok:false, error:message});
@@ -253,6 +279,7 @@ export function listSources(request) { return run('listSources', request, false)
 export function createSource(request) { return run('createSource', request, false); }
 export function updateSource(request) { return run('updateSource', request, false); }
 export function deleteSource(request) { return run('deleteSource', request, false); }
+export function eightballManifest(request) { return run('eightballManifest', request); }
 export function getPublic(request) { return run('getPublic', request, false); }
 export function createPayment(request) { return run('createPayment', request, false); }
 export function paymentStatus(request) { return run('paymentStatus', request, false); }

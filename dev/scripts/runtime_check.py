@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-ROOT = Path(__file__).resolve().parents[5]
+ROOT = Path(os.environ.get("LNBITS_CORE_PATH") or Path(__file__).resolve().parents[5])
 EXT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 TEMP = TemporaryDirectory(prefix="lnbits-clone-runtime-")
@@ -24,6 +24,8 @@ from bolt11 import decode
 from lnbits.core.models.wallets import Wallet
 from lnbits.core.services.extensions import wasm_runtime_limit_defaults
 from lnbits.core.wasm_ext.api.host import ExtensionHostAPI
+from lnbits.core.wasm_ext.routes.open_api import wasm_extension_api_openapi_metadata
+from lnbits.core.wasm_ext.routes.manifest import _WebManifest, _icon_type
 from lnbits.core.wasm_ext.storage.crud import _run_storage_migration
 from lnbits.core.wasm_ext.wasm.invoke import _invoke_wasm_extension_export_sync
 from lnbits.core.wasm_ext.wasm.loader import load_wasm_extension
@@ -36,8 +38,8 @@ async def main():
     settings.lnbits_data_folder = TEMP.name
     settings.lnbits_database_url = None
     settings.lnbits_wasm_extensions_path = str(EXT.parent)
-    extension = load_wasm_extension(EXT.name)
-    kind = EXT.name.removesuffix("wasm")
+    extension = load_wasm_extension("eightballwasm", EXT)
+    kind = extension.id.removesuffix("wasm")
     async with Database(f"ext_{extension.id}").connect() as conn:
         await _run_storage_migration(conn, EXT / "storage/migrations/0001_initial.json")
     wallet = Wallet(id="wallet-1",user="alice",name="Wallet",adminkey="unused",inkey="unused")
@@ -77,6 +79,13 @@ async def main():
         req={"id":source["id"]}
         if kind == "lnticket": req.update(name="Customer",email="buyer@example.com",ltext="two words",sats=1)
         if kind == "invoices": req["famount"]=21
+        manifest = _WebManifest.model_validate(await call("eightball-manifest",req,public=True))
+        assert manifest.name == data["name"]
+        assert all(_icon_type(extension.id, icon.src) == "image/png" for icon in manifest.icons)
+        for route in extension.config.api_routes:
+            metadata = wasm_extension_api_openapi_metadata(extension, route, route.method)
+            local = (metadata.openapi_extra or {}).get("x-lnbits-local-lnurl")
+            assert bool(local) == (route.export in ("lnurl-pay","lnurl-callback"))
         result = value(await call("create-payment",req,public=True))
         invoice, invoice_data, binding = created[-1]
         if kind == "eightball":
@@ -84,11 +93,24 @@ async def main():
             assert decode(invoice.payment_request).description_hash == sha256(lnurl["metadata"].encode()).hexdigest()
         event={"extension":extension.id,"status":"success","pending":False,"paymentHash":result["payment_hash"],
             "walletId":wallet.id,"amount":int(decode(invoice.payment_request).amount_msat),"extra":invoice_data.extra,
-            "payment":{"extension_context":binding}}
+            "payment":{"extension_context":binding.model_dump(mode="json")}}
+        settled = SimpleNamespace(
+            is_in=True, payment_hash=result["payment_hash"], extension=extension.id,
+            wallet_id=wallet.id, extension_context=binding, amount=event["amount"],
+            success=False, pending=True, failed=False
+        )
+        with patch("lnbits.core.crud.payments.get_standalone_payment", AsyncMock(return_value=settled)):
+            request = {"attempt":result["attempt"]}
+            assert value(await call("payment-status",request,public=True)) == {"paid":False}
+            settled.success, settled.pending = True, False
+            recovered = value(await call("payment-status",request,public=True))
+            assert recovered["paid"] and recovered["word"] in data["wordlist"].splitlines()
         value(await call("handle-invoice-paid",event,public=True))
         value(await call("handle-invoice-paid",event,public=True))
         assert value(await call("list-records"))["total"] == 1
-        assert value(await call("payment-status",{"attempt":result["attempt"]},public=True))["paid"] is True
+        assert value(await call("payment-status",request,public=True)) == recovered
+        callback = value(await call("lnurl-callback",dict(req, amount="10000"),public=True))
+        assert decode(callback["pr"]).description_hash == sha256(lnurl["metadata"].encode()).hexdigest()
         try:
             response = await call("list-sources",permissions=[])
             assert response.get("ok") is False
